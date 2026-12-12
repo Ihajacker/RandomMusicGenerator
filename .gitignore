@@ -1,0 +1,25 @@
+# Visual Studio and local builds
+.vs/
+*.user
+*.suo
+/MusicGenerator/
+/x64/
+/Debug/
+/Release/
+/build/
+*.exe
+*.o
+*.obj
+*.pdb
+*.res
+*.zip
+
+# Local exports. Publish only the three current demos.
+*.wav
+*.mid
+!/samples/groove-jazz.wav
+!/samples/groove-jazz.mid
+!/samples/groove-celtic.wav
+!/samples/groove-celtic.mid
+!/samples/groove-house.wav
+!/samples/groove-house.mid

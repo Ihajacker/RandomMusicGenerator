@@ -1,4 +1,4 @@
-# MusicGenerator
+# RandomMusicGenerator
 
 一个用 C++ 编写的命令行作曲工具。输入一串 1～7，生成带有 8-bit 主奏、切分和弦、反拍贝斯和电子鼓的 House 配乐。支持 Windows 直接试听，也可导出立体声 WAV 和多轨 MIDI。
 

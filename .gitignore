@@ -1,25 +1,46 @@
-# Visual Studio and local builds
-.vs/
-*.user
-*.suo
+# Local builds and IDE settings
+/.vs/
+/.vscode/
 /MusicGenerator/
 /x64/
+/x86/
 /Debug/
 /Release/
 /build/
+/out/
+*.user
+*.suo
+*.VC.db
 *.exe
+*.dll
 *.o
 *.obj
 *.pdb
+*.ilk
 *.res
-*.zip
+*.tlog
+*.log
+.env
+.env.*
 
-# Local exports. Publish only the three current demos.
+# Local sound libraries, exports, and archives
+/assets/*
+!/assets/GeneralUser-LICENSE.txt
+/samples/*
+*.sf2
+*.sf3
+*.sfz
+*.ogg
 *.wav
 *.mid
-!/samples/groove-jazz.wav
-!/samples/groove-jazz.mid
-!/samples/groove-celtic.wav
-!/samples/groove-celtic.mid
+*.midi
+*.zip
+*.7z
+*.rar
+*.pending
+*.bak
+!/assets/House-Auto.sf2
 !/samples/groove-house.wav
 !/samples/groove-house.mid
+!/samples/motif-house.wav
+!/samples/motif-house.mid

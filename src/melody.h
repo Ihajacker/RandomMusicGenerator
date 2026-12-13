@@ -1,21 +1,22 @@
 #pragma once
 
 #include <cstdint>
-#include <string_view>
 #include <vector>
 
 namespace music {
 
 constexpr int ticksPerBeat = 480;
-enum class Style { Jazz = 1, Celtic, House, Techno = House, Game = House };
-
-enum class CelticMode { Major, Dorian, Mixolydian, Alternate };
-
-struct JazzBacking {
-    int root = 0; // requested chord root as a scale degree, 0 = automatic
-    bool octave = false;
-    bool breath = false;
-};
+constexpr int motifBars = 2;
+constexpr int motifBeats = 4*motifBars;
+constexpr int unitBeats = 4*motifBeats;
+constexpr int unitTicks = unitBeats*ticksPerBeat;
+// 0 = breakdown, 1 = groove, 2 = peak. Short cues retain their kick.
+inline int houseEnergy(int beat, int beats) {
+    if (beats < 24) return beat < beats/2 ? 1 : 2;
+    const int cycle = beat % 32;
+    if (cycle >= 12 && cycle < 16) return 0;
+    return cycle >= 16 && cycle < 28 ? 2 : 1;
+}
 
 struct Note {
     int degree;  // 1..7 before applying accidental
@@ -25,26 +26,24 @@ struct Note {
     int velocity;
     bool original;
     int accidental = 0; // -1 flat, +1 sharp. MIDI pitch already includes it.
-    CelticMode mode = CelticMode::Major; // resolved per beat, never Alternate
-    int replacedDegree = 0; // input degree when a phrase supplies a different downbeat
-    JazzBacking backing{};
+    int sourceIndex = 0; // zero-based contour position, shared by its ornaments
+    bool motif = false; // two-bar arrangement, propagated to pulseNotes
+    bool linked = false; // eight-bar units with lookahead at their boundaries
 };
 
 using Melody = std::vector<Note>;
 
+// Representative contour tone at each accompaniment pulse.
+Melody pulseNotes(const Melody& notes);
+
 enum class Ornament { Simple = 1, Natural, Flourish };
 
-struct PhraseMatch {
-    std::string_view name;
-    int firstBeat, lastBeat; // inclusive, one-based
-    int semitones;
-};
-
-// One input degree per beat. The same seed and style reproduce the same take.
+// Input degrees describe the contour. The same seed and style reproduce the same take.
 Melody compose(const std::vector<int>& degrees, std::uint32_t seed = 1,
-               bool decorate = true, Ornament ornament = Ornament::Natural,
-               Style style = Style::House, bool usePhrases = true,
-               std::vector<PhraseMatch>* matches = nullptr,
-               CelticMode mode = CelticMode::Major, bool repairJazz = false);
+               bool decorate = true, Ornament ornament = Ornament::Natural);
+Melody composeMotifs(const std::vector<int>& degrees, std::uint32_t seed = 1);
+using Sequence = std::vector<std::vector<int>>;
+Melody composeSequence(const Sequence& units, std::uint32_t seed = 1);
+Melody joinUnits(const Melody& previous, const Melody& next);
 
 } // namespace music

@@ -3,24 +3,13 @@
 #include "soundfont.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
 namespace music {
-
-Sound preset(Style style) {
-    switch (style) {
-    case Style::Jazz:
-        return {67, Chords::Block, 27, Drums::Swing, Bass::Walking, 33, style, 0, 0, 0, true};
-    case Style::Celtic:
-        return {74, Chords::Arpeggio, 47, Drums::Folk, Bass::Roots, 46, style, 0, 0, 0, true};
-    case Style::House:
-        return {39, Chords::Stabs, 82, Drums::House, Bass::Offbeat, 40, style, 8, 11, 11, true};
-    }
-    throw std::invalid_argument("Invalid style");
-}
 
 namespace {
 
@@ -40,28 +29,17 @@ void tag(Bytes& out, const char* name) {
     out.insert(out.end(), name, name + 4);
 }
 
-void validate(const Melody& notes, int bpm, Sound sound) {
+void validate(const Melody& notes, int bpm) {
     if (notes.empty() || bpm < 30 || bpm > 300)
         throw std::invalid_argument("Expected a melody and 30..300 BPM");
-    if (sound.leadBank < 0 || sound.leadBank > 127 || sound.backingBank < 0 ||
-        sound.backingBank > 127 || sound.bassBank < 0 || sound.bassBank > 127 ||
-        sound.gm < 1 || sound.gm > 128 || sound.backingGm < 1 || sound.backingGm > 128 ||
-        sound.bassGm < 1 || sound.bassGm > 128 ||
-        sound.bass < Bass::Off || sound.bass > Bass::Offbeat ||
-        sound.style < Style::Jazz || sound.style > Style::House ||
-        sound.drums < Drums::Off || sound.drums > Drums::House ||
-        sound.chords < Chords::Off || sound.chords > Chords::Stabs)
-        throw std::invalid_argument("Invalid sound settings");
     int tick = 0;
     for (const auto& n : notes) {
-        if (n.start != tick || n.original != (tick % ticksPerBeat == 0) ||
-            n.duration <= 0 || n.duration > ticksPerBeat - tick % ticksPerBeat ||
-            tick > std::numeric_limits<int>::max() - n.duration ||
+        if (n.start < tick || n.duration <= 0 ||
+            n.start > std::numeric_limits<int>::max() - n.duration - ticksPerBeat ||
             n.pitch < 0 || n.pitch > 127 || n.velocity < 1 || n.velocity > 127)
-            throw std::invalid_argument("Expected contiguous notes inside each beat");
-        tick += n.duration;
+            throw std::invalid_argument("Expected ordered non-overlapping notes");
+        tick = n.start+n.duration;
     }
-    if (tick % ticksPerBeat) throw std::invalid_argument("Incomplete final beat");
 }
 
 // Schedule all tracks in ticks first so sampling and MIDI share the same groove.
@@ -82,238 +60,285 @@ struct Track {
 
 constexpr int drumChannel = 9; // MIDI channel 10, zero-based
 
-void drumBeat(Track& drums, Drums style, int beat, int beats) {
+int energyAt(int beat, int beats, bool motif) {
+    if (!motif) return houseEnergy(beat,beats);
+    const int bar = beat/4%8;
+    return (bar==3 || bar==5 || bar==6) ? 2 : 1;
+}
+
+void motifDrums(Track& drums, const Melody& notes, int beats, int firstBar) {
+    constexpr int kick=36, rim=37, snare=38, clap=39, closed=42, open=46, crash=49, shaker=70;
+    std::size_t next=0;
+    int pitch=notes.front().pitch, previous=pitch;
+    for (int beat=0; beat<beats; ++beat) {
+        const int start=beat*ticksPerBeat, pos=beat%4, bar=beat/4;
+        const int section=bar/motifBars%4;
+        bool attack[4]{};
+        int count=0;
+        while (next<notes.size() && notes[next].start<start+ticksPerBeat) {
+            const auto& note=notes[next++];
+            attack[(note.start-start)/120]=true;
+            previous=pitch;
+            pitch=note.pitch;
+            ++count;
+        }
+        const bool busy=count>=2, rising=count && pitch>previous;
+        const bool peak=energyAt(beat,beats,true)==2;
+        const int swing=14+section*3+(bar%2)*4;
+        auto hit=[&](int offset,int key,int velocity) {
+            drums.note(start+offset, std::min(90,ticksPerBeat-offset),key,velocity);
+        };
+        hit(0,kick,pos==0 ? 122 : pos==2 ? 117 : 113);
+        if (beat+1==beats) break;
+        if (beat%motifBeats==0 && section>=2) hit(0,crash,section==3 ? 88 : 60);
+        if (pos%2) {
+            hit(7,clap,pos==3 ? 82 : 76);
+            if (section==3 || peak) hit(0,snare,peak ? 65 : 52);
+        }
+        // Resolve a phrase with free subdivisions only. Keep the kick locked.
+        if (beat%motifBeats==motifBeats-1) {
+            if (section==1 || section==3) {
+                if (!attack[1]) hit(120+swing,47,71);
+                if (!attack[2]) hit(240,45,80);
+                if (!attack[3]) hit(360,41,91);
+            } else {
+                hit(244,closed,57);
+                if (section==2) {
+                    if (!attack[1]) hit(120+swing,snare,51);
+                    if (!attack[3]) hit(360+swing,snare,83);
+                }
+            }
+            continue;
+        }
+        const bool airy = bar%4!=0 && !busy && (pos%2==0 || peak);
+        hit(244,airy ? open : closed,(pos%2 ? 63 : 74)+(rising ? 7 : 0)-(busy ? 12 : 0));
+        if (busy) continue;
+        if (peak && !attack[0]) hit(0,closed,38);
+        const bool ghost = !attack[3] && pos==2 && (bar%4==3 || !count);
+        if (ghost) {
+            hit(360+swing,snare,bar%4==3 ? 48 : 35);
+        }
+        // Rotate two Euclidean patterns against the backbeat. On a held
+        // note the shaker gets more space, while the rim takes priority.
+        for (int step=0; step<4; ++step) {
+            if (attack[step] || (step==3 && ghost)) continue;
+            const int phase=pos*4+step+(bar+firstBar)/2;
+            const int time=step*120+(step%2 ? swing : 0);
+            if (step%2 && bar%4 && (phase*5)%16<5)
+                hit(time,rim,step==1 ? 49 : 57);
+            else if ((peak || section==1 || !count) && (phase*7)%16<7)
+                hit(time,shaker,step%2 ? 78 : 56);
+            else if (peak && step==3) hit(time,closed,44);
+        }
+    }
+}
+
+void drumBeat(Track& drums, int beat, int beats) {
     const int pos = beat % 4;
     auto hit = [&](int offset, int key, int velocity) {
-        drums.note(beat * ticksPerBeat + offset, ticksPerBeat / 4, key, velocity);
+        drums.note(beat * ticksPerBeat + offset, ticksPerBeat/4, key, velocity);
     };
     constexpr int kick = 36, snare = 38, rim = 37, hat = 42, openHat = 46;
     const bool fill = beat % 8 == 7 && beat + 1 < beats;
-    if (style == Drums::Swing) {
-        hit(0, 51, pos % 2 ? 53 : 46); // ride cymbal
-        if (pos % 2) {
-            hit(0, 44, 55);
-            hit(320, 51, pos == 3 ? 47 : 39);
-        } else hit(0, kick, 43);
-        if (beat % 8 == 2 || beat % 8 == 6) hit(160, snare, 29);
-        if (pos == 1 || fill) hit(320, snare, fill ? 54 : 34);
+    const int energy = houseEnergy(beat,beats);
+    if (!energy) {
+        hit(240, hat, 48);
+        if (pos == 3) for (int step=0; step<4; ++step) hit(step*120, snare, 45+step*12);
         return;
     }
-    if (style == Drums::Folk) {
-        // Low and high drum strokes over a three-part pulse.
-        hit(0, pos % 2 ? 45 : 41, pos % 2 ? 51 : 66);
-        if (pos != 3) hit(160, 70, 30);
-        if (pos == 3) hit(160, rim, 43);
-        hit(320, fill ? 47 : 70, fill ? 54 : 40);
-        return;
+    hit(0, kick, pos == 0 ? 122 : 115);
+    if (pos % 2) hit(0, 39, 70);
+    hit(0, hat, 45);
+    if (energy == 2 || pos == 2) hit(120, hat, pos == 2 ? 63 : 36);
+    hit(240, openHat, pos % 2 ? 66 : 77);
+    hit(360, hat, pos == 3 ? 62 : 44);
+    // Rotate five evenly distributed rim hits around a sixteen-step bar.
+    const int rotation = (beat/8)%4;
+    for (int step=0; step<4; ++step) {
+        const int phase = (pos*4 + step + rotation)*5 % 16;
+        if (phase < 5 && (energy == 2 || step != 0))
+            hit(step*120, rim, step == 0 ? 38 : 51);
     }
-    if (style == Drums::House) {
-        hit(0, kick, pos == 0 ? 122 : 115);
-        if (pos % 2) hit(0, 39, 70);
-        hit(0, hat, 45);
-        hit(120, hat, pos == 2 ? 63 : 36);
-        hit(240, openHat, pos % 2 ? 66 : 77);
-        hit(360, hat, pos == 3 ? 62 : 44);
-        if (beat % 4 == 2) hit(120, rim, 63);
-        if (beat % 8 == 4) hit(360, 45, 73);
-        if (fill) {
-            hit(120, 47, 69);
-            hit(240, 45, 77);
-            hit(360, 41, 88);
-        }
-        return;
-    }
-    const bool rock = style == Drums::Rock;
-    const bool swing = style == Drums::Shuffle;
-    if (pos % 2 == 0) hit(0, kick, rock ? 86 : 73);
-    else hit(0, swing ? rim : snare, rock ? 82 : 65);
-
-    const int offbeat = swing ? 320 : 240;
-    hit(0, rock && beat % 8 == 0 ? 49 : hat, rock ? 56 : 43);
+    if (beat % 8 == 4) hit(360, 45, 73);
     if (fill) {
-        // A short tom pickup into every other bar, never beyond the last beat.
-        hit(swing ? 160 : 240, 47, 60);
-        hit(swing ? 320 : 360, 45, 68);
-        return;
+        hit(120, 47, 69);
+        hit(240, 45, 77);
+        hit(360, 41, 88);
     }
-    hit(offbeat, pos == 3 && !swing ? openHat : hat, swing ? 49 : 36);
-    if (rock && (pos == 0 || pos == 2)) hit(240, kick, 67);
-    if (rock && pos == 1) hit(360, snare, 38);
-    if (!rock && beat % 8 == 2) hit(offbeat, kick, 54);
-    if (swing && pos == 3) hit(160, rim, 34);
 }
 
-void bassLine(Track& bass, const std::vector<Chord>& chords, Bass style, Drums drums,
-              const std::vector<bool>& breaths) {
-    const bool rock = drums == Drums::Rock;
-    const int offbeat = drums == Drums::Shuffle || drums == Drums::Swing ||
-                        drums == Drums::Folk ? 320 : 240;
+void bassLine(Track& bass, const std::vector<Chord>& chords, bool motif) {
     for (std::size_t i = 0; i < chords.size(); ++i) {
-        if (breaths[i]) continue;
         const int start = static_cast<int>(i) * ticksPerBeat;
         const int root = chords[i].bassRoot;
         const int fifth = root <= 36 ? root + 7 : root - 5;
         const bool last = i + 1 == chords.size();
-        const int accent = i % 2 == 0 ? 80 : 70;
-        if (style == Bass::Offbeat) {
-            constexpr bool early[] = {true, false, true, false, true, true, false, true};
-            const bool pickup = !last && (i % 4 == 1 || i % 4 == 3);
-            if (early[i % 8]) bass.note(start + 120, 85, root, 74);
-            bass.note(start + 240, pickup ? 86 : 151, root, i % 2 ? 80 : 93);
-            if (pickup) bass.note(start + 360, 82, i % 4 == 3 ? fifth : root + 12, 68);
+        const int energy = energyAt(int(i), int(chords.size()),motif);
+        if (!energy) continue;
+        if (motif) {
+            const bool change = !last && chords[i+1].bassRoot != root;
+            if (energy==2 && i%2==0) bass.note(start+120,96,root,69);
+            bass.note(start+240,change ? 110 : 210,root,i%2 ? 83 : 93);
+            if (change) {
+                const int to = chords[i+1].bassRoot;
+                bass.note(start+360,115,to+(root<to ? -1 : 1),65);
+            }
             continue;
         }
-        if (style == Bass::Roots && drums == Drums::Folk) {
-            bass.note(start, i % 2 ? 177 : 276, root, accent);
-            if (!last && i % 2) bass.note(start + 320, 126, fifth, 57);
-            continue;
-        }
-        if (last || style == Bass::Roots) {
-            bass.note(start, last ? ticksPerBeat : 440, root, accent);
-            continue;
-        }
-        if (style == Bass::Groove) {
-            // Double the kick on its offbeats and answer the snare with a fifth.
-            const bool doubleKick = rock ? i % 2 == 0 : i % 8 == 2;
-            const bool pickup = doubleKick || i % 4 == 1 || (rock && i % 4 == 3);
-            bass.note(start, pickup ? offbeat - 30 : 380, root, accent);
-            if (pickup)
-                bass.note(start + offbeat, ticksPerBeat - offbeat - 30,
-                          doubleKick ? root : fifth, doubleKick ? 73 : 62);
-            continue;
-        }
-
-        // Walk through a repeated chord, then approach the next root by step.
-        const bool repeat = i && i % 2 && root == chords[i - 1].bassRoot;
-        const int key = repeat ? fifth : root;
-        const int target = chords[i + 1].bassRoot;
-        if (i % 2 == 0 || std::abs(key - target) <= 2) {
-            bass.note(start, 450, key, accent);
-            continue;
-        }
-        int approach = target + (key < target ? -1 : 1);
-        const auto natural = [](int pitch) {
-            constexpr bool scale[] = {true,false,true,false,true,true,false,true,false,true,false,true};
-            return scale[pitch % 12];
-        };
-        if (!natural(approach)) approach += key < target ? -1 : 1;
-        bass.note(start, offbeat - 20, key, accent);
-        bass.note(start + offbeat, ticksPerBeat - offbeat - 20, approach, 64);
+        constexpr bool early[] = {true, false, true, false, true, true, false, true};
+        const bool pickup = !last && (i % 4 == 1 || i % 4 == 3);
+        if (early[i % 8] && (energy == 2 || i%2 == 0)) bass.note(start + 120, 85, root, 74);
+        bass.note(start + 240, pickup ? 86 : 151, root, i % 2 ? 80 : 93);
+        if (pickup) bass.note(start + 360, 82, i % 4 == 3 ? fifth : root + 12, 68);
     }
 }
 
-std::vector<Track> arrange(const Melody& notes, Sound sound) {
-    std::vector<bool> breaths;
-    constexpr int breathNoteLength = ticksPerBeat / 3;
-    std::vector<Track> tracks{{0, sound.gm, {}, sound.leadBank}};
-    for (const auto& n : notes) {
-        int gate = n.duration, velocity = n.velocity;
+// A separate monophonic chip voice answers between lead attacks.
+Track chipArpeggio(const Track& lead, const std::vector<Chord>& chords) {
+    Track arp{3,11,{}}; // GM music box on external MIDI players
+    std::size_t next = 0;
+    for (int beat=0; beat<static_cast<int>(chords.size()); ++beat) {
+        const int bar = beat/4%8;
+        if (bar==0 || bar==2 || bar==4 || bar==7 || (bar==1 && beat%2==0)) continue;
+        const auto& keys = chords[beat].pitches;
+        constexpr int up[] = {0,2,3}, down[] = {3,2,0};
+        // Choose the widest contiguous gap, preferring the end of the beat.
+        int run = 0, best = 0, end = 0;
+        for (int slot=2; slot<8; ++slot) {
+            const int t = beat*ticksPerBeat+60*slot;
+            while (next<lead.events.size() && lead.events[next].tick<=t) ++next;
+            // Allow quiet arpeggios under a held note, never across a new attack.
+            const bool busy = (next && lead.events[next-1].velocity &&
+                               t-lead.events[next-1].tick<180) ||
+                              (next<lead.events.size() && lead.events[next].tick<t+60);
+            run = busy ? 0 : std::min(3,run+1);
+            if (run>=best) { best=run; end=t+60; }
+        }
+        if (best<2) continue;
+        for (int step=0; step<best; ++step) {
+            const int index = (beat+beat/motifBeats)%2 ? up[step] : down[step];
+            arp.note(end-60*(best-step),48,keys[index]+24,76-7*step);
+        }
+    }
+    return arp;
+}
+
+std::vector<Track> arrange(const Melody& notes, int firstBar=0) {
+    const bool motif = notes.front().motif;
+    const auto pulses = pulseNotes(notes);
+    const int beats = static_cast<int>(pulses.size());
+    std::vector<Track> tracks{{0, 81, {}}}; // GM 81: square lead for MIDI players
+    for (std::size_t i=0; i<notes.size(); ++i) {
+        const auto& n = notes[i];
         const int beat = n.start / ticksPerBeat;
-        if (sound.groove) {
-            // Articulation only. Even quoted phrases retain their exact onsets.
-            if (sound.style == Style::House) {
-                constexpr int accents[] = {16, -5, 8, 0, 12, -3, 4, 9};
-                velocity += n.original ? accents[beat % 8] : n.start % 480 == 360 ? 14 : 4;
-                gate = std::min(gate, n.original ? (beat % 4 ? 93 : 117) : 74);
-            } else if (sound.style == Style::Jazz) {
-                velocity += n.original ? (beat % 2 ? 9 : -6) : 2;
-                gate = gate * (beat % 2 ? 9 : 7) / 10;
-            } else {
-                velocity += n.original ? (beat % 2 ? -7 : 8) : n.start % 480 == 320 ? 5 : -5;
-                gate = gate * (n.original ? 9 : 7) / 10;
-            }
+        constexpr int accents[] = {16, -5, 8, 0, 12, -3, 4, 9};
+        int velocity = n.velocity + (n.original ? accents[beat % 8] : n.start % 480 == 360 ? 14 : 4);
+        if (!energyAt(beat,beats,motif)) velocity -= 20;
+        int gate = std::min(n.duration, n.original ? (beat%4 ? 93 : 117) : 74);
+        if (motif) {
+            const int jump = i+1<notes.size() ? std::abs(notes[i+1].pitch-n.pitch) : 0;
+            const int percent = !n.original ? 85 : jump==0 ? 79 : jump<=2 ? 96 : 87;
+            int gap = std::min(110,n.duration*(100-percent)/100);
+            if ((n.start+n.duration)%(motifBeats*ticksPerBeat)==0)
+                gap = std::min(n.duration/2,120);
+            gate = n.duration-gap;
         }
-        if (n.original) breaths.push_back(jazzBreathBeat(n, sound));
-        if (breaths[beat]) {
-            if (!n.original) continue;
-            gate = std::min(gate, breathNoteLength);
-        }
-        tracks.front().note(n.start, std::max(1, gate), n.pitch, std::clamp(velocity, 1, 127));
+        tracks.front().note(n.start, gate, n.pitch, std::clamp(velocity, 1, 127));
     }
-    const auto chords = sound.chords != Chords::Off || sound.bass != Bass::Off
-        ? harmonize(notes, sound.style) : std::vector<Chord>{};
-    if (sound.chords != Chords::Off) {
-        tracks.push_back({1, sound.backingGm, {}, sound.backingBank});
+    const auto chords = harmonize(pulses);
+    // The order is shared by WAV and MIDI: lead, chords, drums, bass.
+    tracks.push_back({1, 82, {}, 11});
+    constexpr int offsets[] = {120, -1, 360, 120, -1, 240, 0, -1};
+    for (int beat = 0; beat < beats; ++beat) {
         auto& backing = tracks.back();
-        int start = 0;
-        std::size_t cursor = 0;
-        for (const auto& chord : chords) {
-            while (notes[cursor].start < start) ++cursor;
-            if (breaths[start / ticksPerBeat]) {
-                start += ticksPerBeat;
-                continue;
-            }
-            if (sound.style == Style::Jazz && notes[cursor].backing.octave) {
-                // Let the guitar shadow the sax instead of stacking a block
-                // chord over the same keys. Keep the bass and ride unchanged.
-                for (auto j = cursor; j < notes.size() && notes[j].start < start + ticksPerBeat; ++j) {
-                    const auto& n = notes[j];
-                    backing.note(n.start, std::max(1, n.duration * 4 / 5), n.pitch - 12,
-                                 n.original ? 82 : 64);
-                }
-                start += ticksPerBeat;
-                continue;
-            }
-            const int beat = start / ticksPerBeat;
-            if (sound.chords == Chords::Stabs) {
-                // Two-bar syncopation. Open up close voicings above the bass.
-                constexpr int offsets[] = {120, -1, 360, 120, -1, 240, 0, -1};
-                const int offset = offsets[beat % 8];
-                for (std::size_t j = 0; offset >= 0 && j < chord.pitches.size(); ++j) {
-                    const int key = chord.pitches[j] + (j < 2 ? 12 : 0);
-                    backing.note(start + offset, beat % 4 == 0 ? 97 : 72, key, 49);
-                    if (beat % 8 == 6)
-                        backing.note(start + 360, 90, key, 45);
-                }
-            } else if (sound.chords == Chords::Block) {
-                const bool jazz = sound.style == Style::Jazz;
-                const bool last = beat + 1 == static_cast<int>(chords.size());
-                constexpr int comp[] = {0, 320, 0, 320, 320, 0, 320, 0};
-                const int offset = jazz && !last ? comp[beat % 8] : 0;
-                const int hold = jazz && !last ? (offset ? 113 : 211) : ticksPerBeat;
-                for (int key : chord.pitches)
-                    backing.note(start + offset, hold, key, jazz ? (offset ? 61 : 49) : 42);
-            } else if (sound.style == Style::Celtic) {
-                // Harp in two groups of three, reversing the weaker group.
-                for (int i = 0; i < 3; ++i)
-                    backing.note(start + i * 160, 160, chord.pitches[beat % 2 ? 2-i : i],
-                                 i == 0 ? (beat % 2 ? 63 : 77) : i == 1 ? 42 : 58);
-            } else {
-                constexpr int step = ticksPerBeat / 4;
-                constexpr int order[] = {0, 1, 2, 1};
-                constexpr int velocity[] = {63, 52, 58, 48};
-                for (int i = 0; i < 4; ++i) {
-                    const int index = chord.pitches.size() == 4 ? i : order[i];
-                    backing.note(start + i * step, step, chord.pitches[index], velocity[i]);
-                }
-            }
-            start += ticksPerBeat;
+        const auto& chord = chords[beat];
+        const int start = beat*ticksPerBeat;
+        int offset = energyAt(beat,beats,motif) ? offsets[beat % 8] : -1;
+        const bool change = motif && beat && (chords[beat-1].pitches!=chord.pitches ||
+                                               chords[beat-1].bassRoot!=chord.bassRoot);
+        if (change && offset<0) offset=120;
+        const int length = motif ? std::min(480-offset,change ? 187 : 115)
+                                 : (beat%4==0 ? 97 : 72);
+        for (std::size_t j = 0; offset >= 0 && j < chord.pitches.size(); ++j) {
+            const int key = chord.pitches[j] + (j < 2 ? 12 : 0);
+            backing.note(start + offset, length, key, change ? 57 : 49);
+            if (beat % 8 == 6) backing.note(start + 360, 90, key, 45);
         }
     }
-    if (sound.drums != Drums::Off) {
-        const int kit = sound.drums == Drums::Swing ? 33 :
-                        sound.drums == Drums::House ? 26 : 1;
-        tracks.push_back({drumChannel, kit, {}});
-        const int beats = (notes.back().start + notes.back().duration) / ticksPerBeat;
-        for (int beat = 0; beat < beats; ++beat) {
-            if (breaths[beat]) {
-                tracks.back().note(beat * ticksPerBeat, ticksPerBeat / 8, 44, 44);
-                continue;
-            }
-            drumBeat(tracks.back(), sound.drums, beat, beats);
-        }
-    }
-    if (sound.bass != Bass::Off) {
-        tracks.push_back({2, sound.bassGm, {}, sound.bassBank});
-        bassLine(tracks.back(), chords, sound.bass, sound.drums, breaths);
-    }
+    tracks.push_back({drumChannel, 26, {}});
+    if (motif) motifDrums(tracks.back(),notes,beats,firstBar);
+    else for (int beat = 0; beat < beats; ++beat) drumBeat(tracks.back(), beat, beats);
+    tracks.push_back({2, 40, {}, 11});
+    bassLine(tracks.back(), chords, motif);
+    if (motif) tracks.push_back(chipArpeggio(tracks.front(),chords));
     return tracks;
+}
+
+// Reconstruct a short lead-in before each live join, keeping all channels,
+// synth releases, delay taps and ducking active through the actual downbeat.
+std::vector<float> mixWindow(const Melody& notes, int bpm, int origin, int frames,
+                             long long timeline) {
+    const double scale=60.0*sampleRate/(bpm*ticksPerBeat);
+    const auto base=std::llround((timeline+origin)*scale);
+    std::vector<KeyEvent> events;
+    for (const auto& track : arrange(notes,int(timeline/(4*ticksPerBeat)%32))) {
+        const int bank = track.channel == drumChannel ? 128 : track.bank;
+        for (const auto& e : track.events) {
+            if (e.tick<origin) continue;
+            const auto frame=std::llround((timeline+e.tick)*scale)-base;
+            events.push_back({static_cast<int>(frame),track.gm,e.key,e.velocity,bank,track.channel,
+                              notes.front().motif});
+        }
+    }
+    return renderBank(std::move(events),frames,sampleRate,bpm);
 }
 
 } // namespace
 
-Bytes renderWav(const Melody& notes, int bpm, Sound sound) {
-    validate(notes, bpm, sound);
+MusicStream::MusicStream(int bpm, std::uint32_t initialSeed) : tempo(bpm),seed(initialSeed) {
+    if (bpm<30 || bpm>300) throw std::invalid_argument("Expected 30..300 BPM");
+}
+
+std::vector<std::int16_t> MusicStream::pull(const std::vector<int>& degrees) {
+    const auto& input=degrees.empty() ? theme : degrees;
+    if (input.empty() || input.size()>10)
+        throw std::invalid_argument("Each eight-bar unit needs 1..10 degrees");
+    auto current=composeMotifs(input,seed+unsigned(index)*0x9e3779b9u);
+    auto song=joinUnits(previous,current);
+    const bool first=previous.empty();
+    const long long timeline=first ? 0 : (index-1)*unitTicks;
+    const int origin=first ? 0 : unitTicks-6*ticksPerBeat;
+    const double scale=60.0*sampleRate/(tempo*ticksPerBeat);
+    auto frame=[&](int tick) {
+        return int(std::llround((timeline+tick)*scale)-std::llround((timeline+origin)*scale));
+    };
+    constexpr int blend=sampleRate/20;
+    const int end=frame(first ? unitTicks : 2*unitTicks);
+    const int stop=frame((first ? unitTicks : 2*unitTicks)-ticksPerBeat);
+    const int start=first ? 0 : frame(unitTicks-ticksPerBeat)-blend;
+    const auto pcm=mixWindow(song,tempo,origin,end,timeline);
+    std::vector<std::int16_t> out;
+    out.reserve(2ull*(stop-blend-start));
+    for (int f=start;f<stop-blend;++f) {
+        const int j=f-start;
+        for (int side=0;side<2;++side) {
+            float v=pcm[2*f+side];
+            if (!first && j<blend) {
+                const float a=float(j)/(blend-1);
+                v=v*a+overlap[2*j+side]*(1.f-a);
+            }
+            out.push_back(static_cast<std::int16_t>(v*32767));
+        }
+    }
+    overlap.assign(pcm.begin()+2*(stop-blend),pcm.begin()+2*stop);
+    previous=std::move(current);
+    if (!degrees.empty()) theme=degrees;
+    ++index;
+    return out;
+}
+
+Bytes renderWav(const Melody& notes, int bpm) {
+    validate(notes, bpm);
     // Round absolute positions so a fractional number of samples per beat
     // never accumulates drift.
     const auto sampleAt = [bpm](int tick) {
@@ -338,22 +363,15 @@ Bytes renderWav(const Melody& notes, int bpm, Sound sound) {
     tag(out, "data");
     little(out, dataSize, 4);
 
-    std::vector<KeyEvent> events;
-    for (const auto& track : arrange(notes, sound)) {
-        const int bank = track.channel == drumChannel ? 128 : track.bank;
-        for (const auto& e : track.events)
-            events.push_back({static_cast<int>(sampleAt(e.tick)), track.gm, e.key, e.velocity, bank, track.channel});
-    }
-    auto samples = renderBank(std::move(events), static_cast<int>(frames), sampleRate,
-                              sound.drums == Drums::House ? bpm : 0);
+    const auto samples = mixWindow(notes,bpm,0,static_cast<int>(frames),0);
     for (float v : samples)
         little(out, static_cast<std::uint16_t>(static_cast<int>(v * 32767)), 2);
     return out;
 }
 
-Bytes renderMidi(const Melody& notes, int bpm, Sound sound) {
-    validate(notes, bpm, sound);
-    auto tracks = arrange(notes, sound);
+Bytes renderMidi(const Melody& notes, int bpm) {
+    validate(notes, bpm);
+    auto tracks = arrange(notes);
     const int end = notes.back().start + notes.back().duration;
     Bytes out;
     tag(out, "MThd");
@@ -379,15 +397,17 @@ Bytes renderMidi(const Melody& notes, int bpm, Sound sound) {
                                     static_cast<unsigned char>(part.gm - 1)});
         int tick = 0;
         auto advance = [&](int next) {
-            // At most one silent beat between stabs, so two VLQ bytes suffice.
-            const int delta = next - tick;
-            if (delta >= 128)
-                track.push_back(static_cast<unsigned char>(0x80 | (delta >> 7)));
-            track.push_back(static_cast<unsigned char>(delta & 127));
+            unsigned delta = static_cast<unsigned>(next-tick);
+            unsigned char bytes[5];
+            int size = 0;
+            bytes[size++] = delta & 127;
+            while ((delta >>= 7)) bytes[size++] = 0x80 | (delta & 127);
+            while (size) track.push_back(bytes[--size]);
             tick = next;
         };
         for (const auto& e : part.events) {
-            advance(e.tick);
+            if (e.tick >= end && e.velocity) continue;
+            advance(std::min(end,e.tick));
             const int status = e.velocity ? 0x90 : 0x80;
             track.insert(track.end(), {static_cast<unsigned char>(status | part.channel),
                          static_cast<unsigned char>(e.key), static_cast<unsigned char>(e.velocity)});

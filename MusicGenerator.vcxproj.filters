@@ -16,9 +16,8 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="cli\main.cpp"><Filter>源文件</Filter></ClCompile>
+    <ClInclude Include="cli\live.h"><Filter>头文件</Filter></ClInclude>
     <ClCompile Include="src\melody.cpp"><Filter>源文件</Filter></ClCompile>
-    <ClCompile Include="src\phrases.cpp"><Filter>源文件</Filter></ClCompile>
-    <ClInclude Include="src\phrases.h"><Filter>头文件</Filter></ClInclude>
     <ClCompile Include="src\harmony.cpp"><Filter>源文件</Filter></ClCompile>
     <ClInclude Include="src\harmony.h"><Filter>头文件</Filter></ClInclude>
     <ClCompile Include="src\audio.cpp"><Filter>源文件</Filter></ClCompile>

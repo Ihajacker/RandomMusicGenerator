@@ -1,35 +1,27 @@
 #pragma once
 
-#include "harmony.h"
+#include "melody.h"
 
 namespace music {
-
 using Bytes = std::vector<unsigned char>;
 
-enum class Chords { Off, Block, Arpeggio, Stabs };
-enum class Drums { Off, Pop, Rock, Shuffle, Swing, Folk, House, Techno = House, Electronic = House };
-enum class Bass { Off, Roots, Groove, Walking, Offbeat };
+// Encode the fixed House Auto arrangement; WAV uses the bundled House bank.
+Bytes renderWav(const Melody& notes, int bpm);
+Bytes renderMidi(const Melody& notes, int bpm);
 
-struct Sound {
-    int gm = 1; // 1..128
-    Chords chords = Chords::Off;
-    int backingGm = 5;
-    Drums drums = Drums::Off;
-    Bass bass = Bass::Off;
-    int bassGm = 34; // fingered electric bass
-    Style style = Style::House;
-    int leadBank = 0, backingBank = 0, bassBank = 0;
-    bool groove = false;
+// Single-consumer producer of interleaved 44.1 kHz stereo PCM. Queue access
+// and device I/O belong to the host. Call pull() off the audio callback.
+class MusicStream {
+    int tempo;
+    std::uint32_t seed;
+    std::uint64_t index=0;
+    Melody previous;
+    std::vector<int> theme;
+    std::vector<float> overlap;
+public:
+    MusicStream(int bpm, std::uint32_t initialSeed);
+    // Empty after startup = a new variation. The first block leaves one
+    // beat and a short overlap for the next pull to complete.
+    std::vector<std::int16_t> pull(const std::vector<int>& degrees = {});
 };
-
-Sound preset(Style style);
-
-inline bool jazzBreathBeat(const Note& note, const Sound& sound) {
-    return sound.groove && sound.style == Style::Jazz && note.backing.breath;
-}
-
-// Encode a melody returned by compose(). The SF2 bank is loaded on demand.
-Bytes renderWav(const Melody& notes, int bpm, Sound sound = {});
-Bytes renderMidi(const Melody& notes, int bpm, Sound sound = {});
-
 } // namespace music

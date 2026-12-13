@@ -153,9 +153,8 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="cli\main.cpp" />
+    <ClInclude Include="cli\live.h" />
     <ClCompile Include="src\melody.cpp" />
-    <ClCompile Include="src\phrases.cpp" />
-    <ClInclude Include="src\phrases.h" />
     <ClCompile Include="src\harmony.cpp" />
     <ClInclude Include="src\harmony.h" />
     <ClCompile Include="src\audio.cpp" />

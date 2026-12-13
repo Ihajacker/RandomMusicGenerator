@@ -1,5 +1,5 @@
 #include "melody.h"
-#include "phrases.h"
+#include "harmony.h"
 
 #include <algorithm>
 #include <array>
@@ -29,17 +29,16 @@ bool contains(const Chord& chord, int key) {
 // instead of choosing the density of every beat independently.
 struct Motif {
     std::array<int, 4> counts;
-    bool triplets;
 };
 
 Motif chooseMotif(Ornament style, std::mt19937& random) {
     constexpr Motif natural[] = {
-        {{1, 2, 0, 2}, false}, {{0, 2, 1, 2}, true},
-        {{1, 0, 2, 1}, false}, {{2, 1, 0, 3}, false}
+        {{1, 2, 0, 2}}, {{0, 2, 1, 2}},
+        {{1, 0, 2, 1}}, {{2, 1, 0, 3}}
     };
     constexpr Motif flourish[] = {
-        {{2, 1, 2, 3}, false}, {{1, 3, 1, 2}, true},
-        {{3, 1, 2, 1}, false}, {{2, 2, 1, 3}, true}
+        {{2, 1, 2, 3}}, {{1, 3, 1, 2}},
+        {{3, 1, 2, 1}}, {{2, 2, 1, 3}}
     };
     const auto i = random() % 4;
     return style == Ornament::Flourish ? flourish[i] : natural[i];
@@ -48,7 +47,7 @@ Motif chooseMotif(Ornament style, std::mt19937& random) {
 // Search actual MIDI pitches on both sides of the octave boundary. Only
 // pitch-class comparisons wrap around. A B4 -> C4 leap is still 11 semitones.
 std::array<int, 3> bridge(int from, int target, int count, const Chord& chord,
-                          int incoming, bool chromatic, Style style, std::mt19937& random) {
+                          int incoming, bool chromatic, std::mt19937& random) {
     std::array<int, 3> path{}, best{};
     int bestScore = std::numeric_limits<int>::max();
     auto search = [&](auto& self, int i, int prev, int step, int cost) -> void {
@@ -76,7 +75,7 @@ std::array<int, 3> bridge(int from, int target, int count, const Chord& chord,
                             distance > 2 || delta * (target - key) < 0)) continue;
             const bool chordTone = contains(chord, key);
             int penalty = distance <= 2 ? 0 : distance - 2;
-            if (!last && !chordTone) penalty += style == Style::House ? 5 : 3;
+            if (!last && !chordTone) penalty += 5;
             if (last && chordTone) --penalty;
             if (altered) penalty -= 4;
             if (distance == 5 && !chordTone) penalty += 4;
@@ -95,11 +94,10 @@ std::array<int, 3> bridge(int from, int target, int count, const Chord& chord,
 }
 
 // Tick offsets of the pickups. The leading note is always on the beat.
-std::array<int, 3> rhythm(std::size_t count, bool triplets, std::mt19937& random) {
+std::array<int, 3> rhythm(std::size_t count, std::mt19937& random) {
     switch (count) {
-    case 1: return {triplets ? 320 : (random() % 2 ? 240 : 360)};
+    case 1: return {(random() % 2 ? 240 : 360)};
     case 2:
-        if (triplets) return {160, 320};
         if (random() % 3 == 0) return {120, 360};
         return {240, 360};
     case 3: return {120, 240, 360};
@@ -107,51 +105,134 @@ std::array<int, 3> rhythm(std::size_t count, bool triplets, std::mt19937& random
     }
 }
 
-// Overlay after the free pass so quoted beats do not shift the random
-// sequence or change any unquoted beat for the same seed.
-Melody applyPhrases(const Melody& freeNotes, const Melody& anchors,
-                    const std::vector<PhraseBeat>& quotes) {
-    Melody out;
-    for (const auto& note : freeNotes) {
-        const auto i = note.start / ticksPerBeat;
-        const auto& quote = quotes[i];
-        if (!quote.quoted) {
-            out.push_back(note);
-            continue;
+// Keep a small beam of competing phrases. Memory contains intervals, so the
+// same contour can answer a different downbeat without transposing the input.
+struct Figure {
+    int count = 0;
+    std::array<int, 3> intervals{}, offsets{};
+};
+
+struct Route {
+    int cost = 0;
+    int incoming = 0;
+    bool altered = false;
+    std::array<Figure, 4> figures{};
+};
+
+static Melody planFills(const Melody& anchors, const std::vector<Chord>& chords,
+                        std::uint32_t seed, Ornament ornament) {
+    std::mt19937 random(seed);
+    const auto motif = chooseMotif(ornament, random);
+    const bool simple = ornament == Ornament::Simple;
+    const int beats = static_cast<int>(anchors.size());
+    constexpr int width = 4;
+    Melody notes;
+    std::array<Figure,4> memory{};
+    Route carry;
+    for (int base = 0; base < beats - 1; base += width) {
+        const int bar = base / width;
+        const int length = std::min(width, beats - 1 - base);
+        const bool reprise = bar > 0;
+        const int energy = houseEnergy(base, beats);
+        carry.cost = 0;
+        std::vector<Route> beam{carry};
+        for (int slot = 0; slot < length; ++slot) {
+            const int i = base + slot;
+            const int from = anchors[i].pitch, target = anchors[i+1].pitch;
+            const int gap = std::abs(target - from);
+            const auto& remembered = memory[slot];
+            int desired = motif.counts[slot];
+            if (ornament == Ornament::Natural) {
+                constexpr int loop[] = {2,1,0,2};
+                desired = loop[slot];
+            }
+            if (reprise && slot < width - 1) desired = remembered.count;
+            if (energy == 0 || (energy == 1 && slot == width-1)) desired = 0;
+            if (energy == 2 && slot == width-1) desired = 2;
+            if (simple) desired = gap > 4 || (gap == 0 && random()%2) ? 1 : 0;
+            const int minimum = gap > 8 ? 2 : gap > 4 ? 1 : 0;
+            const int limit = simple ? std::max(1,minimum) : 3;
+            desired = std::clamp(desired,minimum,limit);
+            std::vector<Route> candidates;
+            for (const auto& prior : beam) {
+                for (int trial = 0; trial < 3; ++trial) {
+                    const int count = trial == 0 ? desired :
+                        std::clamp(desired + (trial == 1 ? -1 : 1), minimum, limit);
+                    if (trial && count == desired && count == 0) continue;
+                    if (simple && trial && count > desired) continue;
+                    Route route = prior;
+                    auto& figure = route.figures[slot];
+                    figure = {};
+                    figure.count = count;
+                    route.cost += 5 * std::abs(count - desired) + int(random()%6);
+                    if (slot && count >= 2 && prior.figures[slot-1].count >= 2)
+                        route.cost += ornament == Ornament::Flourish ? 1 : 6;
+                    figure.offsets = rhythm(count, random);
+                    if (reprise && count == remembered.count && slot < width-1 && !trial)
+                        figure.offsets = remembered.offsets;
+                    const bool chromatic = !prior.altered && !simple && random()%100 < 10u;
+                    int prev = from;
+                    route.altered = false;
+                    if (count) {
+                        auto fill = bridge(from,target,count,chords[i],prior.incoming,chromatic,random);
+                        for (int j=0; j<count; ++j) {
+                            const int key = fill[j];
+                            figure.intervals[j] = key-from;
+                            route.cost += std::max(0,std::abs(key-prev)-3);
+                            if (contains(chords[i],key)) route.cost -= 3;
+                            if (reprise && slot < width-1 && j < remembered.count) {
+                                const int distance = std::abs(figure.intervals[j]-remembered.intervals[j]);
+                                route.cost += std::min(5,distance) * 2;
+                            }
+                            prev = key;
+                        }
+                        route.altered = !degreesByClass[prev%12];
+                        if (route.altered && count == 1 && figure.offsets[0] == 240)
+                            figure.offsets[0] = 360;
+                    }
+                    route.incoming = target-prev;
+                    route.cost += std::max(0,std::abs(route.incoming)-2);
+                    candidates.push_back(route);
+                }
+            }
+            std::stable_sort(candidates.begin(),candidates.end(),
+                [](const Route& a, const Route& b) { return a.cost < b.cost; });
+            candidates.resize(std::min<std::size_t>(3,candidates.size()));
+            beam.swap(candidates);
         }
-        if (!note.original) continue;
-        out.push_back(anchors[i]);
-        for (const auto& pickup : quote.pickups) {
-            const int start = note.start + pickup.offset;
-            const int key = pickup.pitch;
-            const int accidental = degreesByClass[key % 12] ? 0 :
-                                   (key < anchors[i+1].pitch ? 1 : -1);
-            const int degree = degreesByClass[(key - accidental) % 12];
-            out.back().duration = start - out.back().start;
-            out.push_back({degree, key, start, ticksPerBeat - pickup.offset,
-                           pickup.offset == 160 ? 74 : 78, false, accidental});
-            out.back().backing = quote.backing;
+        carry = beam.front();
+        if (beam.size()>1 && beam[1].cost <= carry.cost+2 && random()%4 == 0) carry = beam[1];
+        if (bar%4 == 0) memory = carry.figures;
+        for (int slot=0; slot<length; ++slot) {
+            const auto& anchor = anchors[base+slot];
+            notes.push_back(anchor);
+            const auto& f = carry.figures[slot];
+            for (int j=0; j<f.count; ++j) {
+                const int key = anchor.pitch + f.intervals[j];
+                const int offset = f.offsets[j];
+                const int start = anchor.start + offset;
+                notes.back().duration = start - notes.back().start;
+                const int accidental = degreesByClass[key%12] ? 0 :
+                    (key < anchors[base+slot+1].pitch ? 1 : -1);
+                const int velocity = 58 + int(random()%11) + 3*energy +
+                    (offset == 240 ? 8 : 0) + (j+1 == f.count ? 4 : 0) - (accidental ? 9 : 0);
+                notes.push_back({degreesByClass[(key-accidental)%12],key,start,
+                                 ticksPerBeat-offset,velocity,false,accidental});
+            }
         }
     }
-    return out;
+    notes.push_back(anchors.back());
+    return notes;
 }
 
 } // namespace
 
-static CelticMode resolveMode(CelticMode mode, int beat) {
-    if (mode != CelticMode::Alternate) return mode;
-    return (beat / 8) % 2 ? CelticMode::Mixolydian : CelticMode::Dorian;
-}
-
-static int modalKey(CelticMode mode, int degree) {
-    constexpr int dorian[] = {62,64,65,67,69,71,72};
-    return dorian[degree-1] + (degree == 3 && mode == CelticMode::Mixolydian);
-}
-
-static Melody composeDegrees(const std::vector<int>& degrees, std::uint32_t seed, bool decorate,
-               Ornament ornament, Style style, bool usePhrases, std::vector<PhraseMatch>* matches, CelticMode mode, bool repairJazz) {
-    if (matches) matches->clear();
-    if (degrees.empty() || degrees.size() > std::numeric_limits<int>::max() / ticksPerBeat)
+Melody compose(const std::vector<int>& degrees, std::uint32_t seed, bool decorate,
+               Ornament ornament) {
+    // Reserve room for longer spans in the performance grid.
+    if (degrees.size() > std::numeric_limits<int>::max()/2400)
+        throw std::invalid_argument("Sequence too long");
+    if (degrees.empty())
         throw std::invalid_argument("Invalid sequence length");
 
     Melody anchors;
@@ -160,140 +241,189 @@ static Melody composeDegrees(const std::vector<int>& degrees, std::uint32_t seed
         const int start = static_cast<int>(anchors.size()) * ticksPerBeat;
         anchors.push_back({d, pitch(d), start, ticksPerBeat, 96, true});
     }
-    if (!decorate || anchors.size() == 1) return anchors;
-
-    auto performance = anchors;
-    if (mode != CelticMode::Major) {
-        for (auto& n : performance) {
-            n.mode = resolveMode(mode, n.start / ticksPerBeat);
-            n.pitch = modalKey(n.mode, n.degree);
+    auto notes = decorate && anchors.size() > 1
+        ? planFills(anchors, harmonize(anchors), seed, ornament)
+        : anchors;
+    std::mt19937 rhythm(seed ^ 0x72f7ab39u);
+    std::vector<int> contour;
+    for (const auto& n : notes) if (n.original) contour.push_back(n.pitch);
+    const int count = static_cast<int>(contour.size());
+    std::vector<int> starts;
+    int time = 0;
+    for (int i=0; i<count;) {
+        const int left = count-i;
+        const int choice = rhythm()%100;
+        auto add = [&](int span) {
+            starts.push_back(time);
+            time += span;
+            ++i;
+        };
+        if (left == 1) {
+            add(count > 3 && choice < 35 ? 960 : 480);
+            break;
+        }
+        const bool step = std::abs(contour[i]-contour[i+1]) <= 2;
+        const bool peak = i && contour[i] > contour[i-1] && contour[i] > contour[i+1];
+        if (left >= 4 && choice < 17) {
+            add(720); add(720); add(480); // 3+3+2
+        } else if (left > 2 && step && !peak && choice < 62) {
+            add(240); add(240);
+        } else if (left > 2 && choice > 86) {
+            add(480);
+        } else {
+            constexpr int shortNote = 360;
+            const bool linger = peak || choice%2;
+            add(linger ? 960-shortNote : shortNote);
+            add(linger ? shortNote : 960-shortNote);
         }
     }
-    auto chords = harmonize(performance, style);
-    // Bridge and phrase scoring work in C scale degrees. Project the actual
-    // accompaniment back into that space, retaining its chord membership.
-    if (mode != CelticMode::Major) {
-        for (std::size_t i = 0; i < chords.size(); ++i)
-            for (auto& p : chords[i].pitches)
-                for (int d = 1; d <= 7; ++d)
-                    if (modalKey(performance[i].mode, d) % 12 == p % 12) {
-                        p = pitch(d) - 12;
-                        break;
-                    }
-    }
-    std::vector<PhraseBeat> quotes;
-    if (usePhrases && style != Style::House && anchors.size() >= 3) {
-        quotes = matchPhrases(anchors, chords, style, ornament, matches, repairJazz);
-        bool changed = false;
-        for (std::size_t i = 0; i < quotes.size(); ++i) {
-            anchors[i].backing = quotes[i].backing;
-            if (!quotes[i].replacement) continue;
-            auto& n = anchors[i];
-            n.replacedDegree = n.degree;
-            n.pitch = quotes[i].replacement;
-            n.degree = degreesByClass[n.pitch % 12];
-            changed = true;
+    starts.push_back(time);
+    int index = -1, base = 0, previous = -1;
+    for (std::size_t j=0; j<notes.size(); ++j) {
+        auto& n = notes[j];
+        if (n.original) {
+            base = n.start;
+            ++index;
         }
-        if (changed) chords = harmonize(anchors, style);
+        const int span = starts[index+1]-starts[index];
+        int phase = n.start-base;
+        n.sourceIndex = index;
+        int onset = starts[index]+phase*span/480;
+        onset = std::clamp(onset,previous+1,starts[index+1]-1);
+        n.start = onset;
+        if (j) notes[j-1].duration = n.start-notes[j-1].start;
+        previous = onset;
     }
-    std::mt19937 random(seed);
-    const auto motif = chooseMotif(ornament, random);
-    Melody notes;
-    bool lastAltered = false;
-    for (std::size_t i = 0; i < anchors.size(); ++i) {
-        const auto& anchor = anchors[i];
-        const int incoming = i ? anchor.pitch - notes.back().pitch : 0;
-        notes.push_back(anchor);
-        if (i + 1 == anchors.size()) break;
-
-        const int target = anchors[i + 1].pitch;
-        const int gap = std::abs(anchor.pitch - target);
-        int count = motif.counts[i % 4];
-        if (style == Style::House) {
-            // Leave gaps in a two-bar sixteenth-note pattern.
-            constexpr int houseCounts[] = {2, 1, 0, 2, 2, 0, 1, 3};
-            if (ornament == Ornament::Natural) count = houseCounts[i % 8];
-            if (i % 8 == 7 && ornament == Ornament::Flourish) count = 3;
-        } else if (i >= 4 && random() % 4 == 0) count = random() % 3;
-        if (ornament == Ornament::Simple)
-            count = gap > 4 || (gap == 0 && random() % 2) ? 1 : 0;
-        else if (i + 2 == anchors.size())
-            count = ornament == Ornament::Flourish ? 2 + random() % 2 : 1;
-        count = std::max(count, gap > 8 ? 2 : gap > 4 ? 1 : 0);
-        if (!count) { lastAltered = false; continue; }
-
-        const bool swing = style == Style::Jazz || style == Style::Celtic;
-        auto offsets = rhythm(count, swing && (style == Style::Celtic || motif.triplets || i % 2), random);
-        const bool chromatic = !lastAltered && style != Style::Celtic &&
-            ornament != Ornament::Simple && random() % 100 < (style == Style::Jazz ? 55u : 16u);
-        const auto fill = bridge(anchor.pitch, target, count, chords[i], incoming, chromatic, style, random);
-        lastAltered = !degreesByClass[fill[count - 1] % 12];
-        if (lastAltered && count == 1 && offsets[0] == 240) offsets[0] = 360;
-
-        for (int j = 0; j < count; ++j) {
-            const int key = fill[j];
-            const int start = anchor.start + offsets[j];
-            notes.back().duration = start - notes.back().start;
-            const int accidental = degreesByClass[key % 12] ? 0 : (key < target ? 1 : -1);
-            const int degree = degreesByClass[(key - accidental) % 12];
-            const int velocity = 58 + static_cast<int>(random() % 10)
-                               + (offsets[j] == 240 ? 10 : 0) + (j == count - 1 ? 5 : 0)
-                               - (accidental ? 9 : 0);
-            notes.push_back({degree, key, start, ticksPerBeat - offsets[j], velocity, false, accidental});
-        }
-    }
-    if (quotes.empty()) return notes;
-    return applyPhrases(notes, anchors, quotes);
+    notes.back().duration = time-notes.back().start;
+    return notes;
 }
 
-Melody compose(const std::vector<int>& degrees, std::uint32_t seed, bool decorate,
-               Ornament ornament, Style style, bool usePhrases, std::vector<PhraseMatch>* matches,
-               CelticMode mode, bool repairJazz) {
-    // Match tunes in scale degrees before putting them in the performance mode.
-    if (style != Style::Celtic) mode = CelticMode::Major;
-    auto notes = composeDegrees(degrees, seed, decorate, ornament, style, usePhrases, matches, mode, repairJazz);
-    if (style == Style::Jazz && decorate && degrees.size() >= 3) {
-        // Independent of fill generation so a replay keeps the same breaths.
-        std::mt19937 timing(seed ^ 0x82659a31u);
-        int next = std::uniform_int_distribution<int>(2, std::min(4, int(degrees.size()) - 1))(timing);
-        int previousGap = 0;
-        for (auto& note : notes) {
-            const int beat = note.start / ticksPerBeat;
-            if (beat > next) {
-                int gap = std::uniform_int_distribution<int>(3, previousGap ? 5 : 6)(timing);
-                if (previousGap && gap >= previousGap) ++gap;
-                next += gap;
-                previousGap = gap;
+Melody composeMotifs(const std::vector<int>& degrees, std::uint32_t seed) {
+    if (degrees.empty() || degrees.size() > 1024)
+        throw std::invalid_argument("Expected 1..1024 degrees");
+    constexpr int bar = 4*ticksPerBeat;
+    const int size = static_cast<int>(degrees.size());
+    const int groups = (size+4)/5;
+    Melody result;
+    const int sections = (groups+1)/2*4;
+    for (int s=0; s<sections; ++s) {
+        const int role = s%4; // A, A', B, A''
+        const int base = (s/4)*2;
+        const bool derived = role==2 && base+1==groups;
+        const int g = base+(role==2 && !derived ? 1 : 0);
+        const int first = (g*size+groups-1)/groups;
+        // Balance the phrases so a trailing digit doesn't become a solo bar.
+        const int last = ((g+1)*size+groups-1)/groups;
+        const std::vector<int> cell(degrees.begin()+first,degrees.begin()+last);
+        // Pick anchor onsets in sixteenths before selecting passing notes.
+        constexpr int grid[5][3][5] = {
+            {{0},{0},{0}},
+            {{0,8},{0,6},{0,10}},
+            {{0,6,12},{0,4,10},{0,6,10}},
+            {{0,3,8,12},{0,4,7,12},{0,6,9,12}},
+            {{0,3,6,8,12},{0,4,7,10,12},{0,3,6,10,13}}
+        };
+        const auto localSeed = seed+g*0x9e3779b9u;
+        const int variation = role==1 ? 1 : derived ? 2 : 0;
+        const auto& pattern = grid[cell.size()-1][(localSeed%3+variation)%3];
+        auto phrase = compose(cell,localSeed+role*317u);
+        for (int pass=0; pass<motifBars; ++pass) {
+            for (std::size_t k=0; k<phrase.size(); ++k) {
+                auto n = phrase[k];
+                const int slot = n.sourceIndex;
+                int step = pattern[slot];
+                if (!n.original) {
+                    // Keep only the final approach to a target, never crowd a short gap.
+                    const int width = pattern[slot+1]-step;
+                    if (width<3 || !phrase[k+1].original) continue;
+                    if (role==3 ? pass==1 : pass==0) continue;
+                    if (role==0 && slot%2) continue;
+                    step += width-(width>=5 && !n.accidental ? 2 : 1);
+                }
+                if (derived || (role==3 && pass==0)) n.pitch += 12;
+                n.start = (motifBars*s+pass)*bar+step*120;
+                n.motif = true;
+                n.sourceIndex += first;
+                if (!result.empty()) result.back().duration = n.start-result.back().start;
+                result.push_back(n);
             }
-            note.backing.breath = beat == next;
         }
     }
-    if (style != Style::Celtic || mode == CelticMode::Major) return notes;
-    Melody out;
-    for (auto n : notes) {
-        const int beat = n.start / ticksPerBeat;
-        n.mode = resolveMode(mode, beat);
-        n.pitch += modalKey(n.mode, n.degree) - pitch(n.degree);
-        // A long roll divides a held jig pulse with a cut and a tap.
-        // Keep both the next downbeat and the final note free of grace notes.
-        if (decorate && ornament != Ornament::Simple && n.original &&
-            n.duration == ticksPerBeat && beat + 1 < static_cast<int>(degrees.size()) &&
-            (beat % 2 == 0 || degrees[beat+1] == n.degree)) {
-            n.duration = 132;
-            out.push_back(n);
-            auto grace = [&](int offset, int direction) {
-                int d = n.degree + direction;
-                const int shift = d == 8 ? 12 : d == 0 ? -12 : 0;
-                d = d == 8 ? 1 : d == 0 ? 7 : d;
-                out.push_back({d, modalKey(n.mode, d) + shift, n.start + offset, 28, 72, false, 0, n.mode});
-            };
-            grace(132, 1);
-            out.push_back({n.degree,n.pitch,n.start+160,132,82,false,0,n.mode});
-            grace(292, -1);
-            out.push_back({n.degree,n.pitch,n.start+320,160,85,false,0,n.mode});
-        } else out.push_back(n);
+    result.back().duration = sections*motifBars*bar-result.back().start;
+    return result;
+}
+
+namespace {
+void appendUnit(Melody& song, const Melody& unit) {
+    if (unit.empty() || unit.front().start!=0 || !unit.front().motif ||
+        unit.back().start+unit.back().duration!=unitTicks)
+        throw std::invalid_argument("Expected one eight-bar motif");
+    const int offset = song.empty() ? 0 : song.back().start+song.back().duration;
+    if (offset) {
+        auto& last = song.back();
+        const int delta = unit.front().degree-last.degree;
+        // Approach a distant new theme by a diatonic neighbour. This stays
+        // inside the last beat, which can be revised while audio is playing.
+        if (std::abs(delta)>=3 && last.duration>=360) {
+            const int d=unit.front().degree+(delta>0 ? -1 : 1);
+            last.duration-=120;
+            song.push_back({d,pitch(d),offset-120,120,74,false,0,last.sourceIndex,true,true});
+        }
     }
-    return out;
+    for (auto note : unit) {
+        note.start+=offset;
+        note.linked=true;
+        song.push_back(note);
+    }
+}
+} // namespace
+
+Melody joinUnits(const Melody& previous, const Melody& next) {
+    Melody song;
+    if (!previous.empty()) appendUnit(song,previous);
+    appendUnit(song,next);
+    return song;
+}
+
+Melody composeSequence(const Sequence& units, std::uint32_t seed) {
+    if (units.empty() || units.size()>std::numeric_limits<int>::max()/unitTicks)
+        throw std::invalid_argument("Invalid sequence length");
+    Melody song;
+    for (std::size_t i=0;i<units.size();++i) {
+        if (units[i].empty() || units[i].size()>10)
+            throw std::invalid_argument("Each eight-bar unit needs 1..10 degrees");
+        appendUnit(song,composeMotifs(units[i],seed+unsigned(i)*0x9e3779b9u));
+    }
+    return song;
+}
+
+Melody pulseNotes(const Melody& notes) {
+    Melody pulses;
+    if (notes.empty()) return pulses;
+    const int end = notes.back().start + notes.back().duration;
+    // Compare overlap of whole figures. A grace note cannot steal a chord.
+    std::vector<const Note*> points;
+    for (const auto& n : notes) if (n.original) points.push_back(&n);
+    if (points.empty()) points.push_back(&notes.front());
+    std::size_t first = 0;
+    for (long long t=0; t<end; t+=ticksPerBeat) {
+        while (first+1 < points.size() && points[first+1]->start <= t) ++first;
+        std::size_t best = first;
+        long long longest = -1;
+        for (auto i=first; i<points.size() && points[i]->start<t+ticksPerBeat; ++i) {
+            const long long until = i+1 < points.size() ? points[i+1]->start : end;
+            const auto overlap = std::min(t+ticksPerBeat,until)-std::max<long long>(t,points[i]->start);
+            if (overlap > longest || (overlap == longest && points[best]->start < t)) {
+                longest = overlap;
+                best = i;
+            }
+        }
+        pulses.push_back(*points[best]);
+        pulses.back().original = true;
+        pulses.back().start = static_cast<int>(t);
+        pulses.back().duration = std::min(ticksPerBeat,end-pulses.back().start);
+    }
+    return pulses;
 }
 
 } // namespace music

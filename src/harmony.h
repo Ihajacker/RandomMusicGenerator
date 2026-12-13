@@ -10,7 +10,7 @@ struct Chord {
     int bassRoot; // root in the bass register, independent of chord inversion
 };
 
-// One chord per beat. Only original notes guide the progression.
-std::vector<Chord> harmonize(const Melody& notes, Style style = Style::House);
+// One chord per contour point. Pass pulseNotes(notes) for the rhythm section.
+std::vector<Chord> harmonize(const Melody& notes);
 
 } // namespace music

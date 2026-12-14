@@ -39,8 +39,11 @@
 *.rar
 *.pending
 *.bak
+*.raw
 !/assets/House-Auto.sf2
+!/assets/Guests.sf2
 !/samples/groove-house.wav
 !/samples/groove-house.mid
 !/samples/motif-house.wav
+!/samples/motif-retro.wav
 !/samples/motif-house.mid

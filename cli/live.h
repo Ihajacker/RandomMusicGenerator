@@ -103,7 +103,7 @@ class LivePlayer {
         return 0;
     }
 public:
-    LivePlayer(int bpm,unsigned seed) : stream(bpm,seed),
+    LivePlayer(int bpm,unsigned seed,music::Sound sound) : stream(bpm,seed,sound),
         runway(2ull*(44100*180/(bpm<120 ? bpm : 120))) {
         quit=CreateEventW(nullptr,TRUE,FALSE,nullptr);
         if (!quit) throw std::runtime_error("无法初始化播放器。");

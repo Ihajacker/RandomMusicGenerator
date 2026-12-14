@@ -4,7 +4,6 @@
 #include <charconv>
 #include <fstream>
 #include <iostream>
-#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -24,6 +23,7 @@ struct Options {
     unsigned seed = 0;
     bool fixedSeed = false;
     bool compact = false;
+    music::Sound sound = music::Sound::Retro;
 };
 
 struct Palette {
@@ -34,6 +34,13 @@ struct Palette {
 };
 
 Palette ink;
+
+music::Sound parseSound(std::string_view name) {
+    if (name=="retro") return music::Sound::Retro;
+    if (name=="clean") return music::Sound::Clean;
+    if (name=="house") return music::Sound::House;
+    throw std::invalid_argument("音色支持 retro、clean 或 house。");
+}
 
 unsigned number(std::string_view s) {
     unsigned n = 0;
@@ -69,7 +76,9 @@ music::Melody generate(const std::vector<int>& degrees, const Options& opt) {
 void show(const music::Melody& notes, const Options& opt) {
     std::cout << "\n  House Auto / " << opt.bpm << " BPM / 种子 " << opt.seed;
     std::cout << (notes.front().motif ? " / 两小节动机" : " / 短版");
-    std::cout << "\n  [原音] 补音 | 伴奏拍\n  ";
+    std::cout << (opt.sound==music::Sound::Retro ? " / Retro" :
+                  opt.sound==music::Sound::Clean ? " / Clean" : " / House");
+    std::cout << (notes.front().motif ? "\n  [原音] (回应) 补音 | 伴奏拍\n  " : "\n  [原音] 补音 | 伴奏拍\n  ");
     const auto progression = music::harmonize(music::pulseNotes(notes));
     constexpr int group = 4;
     int beat = 0;
@@ -83,8 +92,12 @@ void show(const music::Melody& notes, const Options& opt) {
     };
     for (const auto& n : notes) {
         showBeats(n.start);
-        if (n.original) {
+        if (n.rest) {
+            std::cout << "休" << n.duration/music::ticksPerBeat << "拍 ";
+        } else if (n.original) {
             std::cout << ink.accent << "[" << n.degree << (n.pitch>=72 ? "+] " : "] ") << ink.reset;
+        } else if (n.response) {
+            std::cout << "(" << n.degree << (n.pitch>=72 ? "+) " : ") ");
         } else {
             if (n.accidental) std::cout << (n.accidental > 0 ? '#' : 'b');
             std::cout << n.degree;
@@ -108,7 +121,7 @@ void writeFile(const std::string& file, const music::Bytes& data) {
 }
 
 void save(const std::string& base, const music::Melody& notes, const Options& opt) {
-    writeFile(base + ".wav", music::renderWav(notes, opt.bpm));
+    writeFile(base + ".wav", music::renderWav(notes, opt.bpm, opt.sound));
     writeFile(base + ".mid", music::renderMidi(notes, opt.bpm));
 }
 
@@ -139,7 +152,7 @@ public:
     ~Player() { stop(); }
     void play(const music::Melody& notes, const Options& opt, bool async) {
         stop();
-        buffer = music::renderWav(notes, opt.bpm);
+        buffer = music::renderWav(notes, opt.bpm, opt.sound);
         if (!PlaySoundA(reinterpret_cast<LPCSTR>(buffer.data()), nullptr,
                         SND_MEMORY | SND_NODEFAULT | (async ? SND_ASYNC : SND_SYNC)))
             throw std::runtime_error("无法播放，请检查音频设备，或导出文件试听。");
@@ -157,6 +170,8 @@ struct Player {
 void usage() {
     std::cout << "MusicGenerator（House Auto）\n"
                  "用法：MusicGenerator 3172546 [--bpm 120] [--seed 42] [--out house] [--compact]\n"
+                 "启动时自动随机选择种子。指定 --seed 可复现编曲。\n"
+                 "音色：--sound retro（默认，轻失真）、clean（无失真）或 house。交互时输入音色名切换。\n"
                  "每 8 小节按 A A' B A'' 编排。超过 64 音或指定 --compact 时使用短版。\n"
                  "连续导出：MusicGenerator 512432675 --next 3172546 --out chain\n"
                  "Windows 连续播放：MusicGenerator --live [--bpm 120] [--seed 42]\n"
@@ -177,7 +192,7 @@ void liveMode(Options opt, const music::Sequence& initial) {
                  "\n120 BPM 时提前约 2 秒锁定下一段。x 清空并停止，q 退出。\n";
     bool startup=true;
     for (;;) {
-        LivePlayer player(opt.bpm,opt.seed);
+        LivePlayer player(opt.bpm,opt.seed,opt.sound);
         auto add=[&](const std::vector<int>& d) {
             const auto index=player.enqueue(d);
             std::cout << "已排入第 " << index << " 段\n";
@@ -202,8 +217,8 @@ void liveMode(Options opt, const music::Sequence& initial) {
 void interactive(Options opt) {
     Player player;
     std::vector<int> degrees;
-    if (!opt.fixedSeed) opt.seed = std::random_device{}();
     usage();
+    std::cout << "  启动种子 " << opt.seed << '\n';
     std::string line;
     while (std::cout << "\n  > " && std::getline(std::cin, line)) {
         try {
@@ -213,14 +228,20 @@ void interactive(Options opt) {
             if (line == "h" || line == "?") { usage(); continue; }
             if (line == "g auto") { std::cout << "House Auto\n"; continue; }
             if (line.rfind("b ",0) == 0) { opt.bpm = tempo(line.substr(2)); continue; }
+            const bool changeSound = line=="retro" || line=="clean" || line=="house";
+            if (changeSound) {
+                opt.sound=parseSound(line);
+                if (degrees.empty()) { std::cout << "已切换到 " << line << '\n'; continue; }
+            }
             const bool saveTake = line == "s";
-            const bool replay = line == "p" || line == "r";
+            const bool replay = line == "p" || line == "r" || changeSound;
             if (saveTake || replay) {
                 if (degrees.empty()) { std::cout << "请先输入数字旋律。\n"; continue; }
-                if (line == "r") opt.seed = std::random_device{}();
+                if (line == "r") opt.seed = music::randomSeed();
             } else {
+                const bool first=degrees.empty();
                 degrees = parse(line);
-                if (!opt.fixedSeed) opt.seed = std::random_device{}();
+                if (!first && !opt.fixedSeed) opt.seed = music::randomSeed();
             }
             const auto notes = generate(degrees,opt);
             show(notes,opt);
@@ -245,6 +266,11 @@ int main(int argc, char** argv) {
             if (arg == "--help" || arg == "-h") { usage(); return 0; }
             if (arg == "--compact") { opt.compact = true; continue; }
             if (arg == "--live") { live=true; continue; }
+            if (arg == "--sound") {
+                if (++i>=argc) throw std::invalid_argument("请指定 retro、clean 或 house。");
+                opt.sound=parseSound(argv[i]);
+                continue;
+            }
             if (arg == "--next") {
                 if (input.empty() || ++i>=argc) throw std::invalid_argument("用法：51243 --next 2675");
                 units.push_back(unit(argv[i]));
@@ -262,10 +288,10 @@ int main(int argc, char** argv) {
             } else if (!units.empty()) throw std::invalid_argument("每段之前加 --next，带空格的数列请用引号。");
             else input += arg;
         }
+        if (!opt.fixedSeed) opt.seed = music::randomSeed();
         if (live || !units.empty()) {
             if (opt.compact || (live && !out.empty()))
                 throw std::invalid_argument("连续编排不支持 --compact，实时播放不能同时指定 --out。");
-            if (!opt.fixedSeed) opt.seed=std::random_device{}();
             if (!input.empty()) units.insert(units.begin(),unit(input));
             if (live) { liveMode(opt,units); return 0; }
             const auto notes=music::composeSequence(units,opt.seed);
@@ -275,7 +301,6 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (input.empty() && out.empty()) { interactive(opt); return 0; }
-        if (!opt.fixedSeed) opt.seed = std::random_device{}();
         const auto notes = generate(parse(input),opt);
         show(notes,opt);
         if (!out.empty()) save(out,notes,opt);

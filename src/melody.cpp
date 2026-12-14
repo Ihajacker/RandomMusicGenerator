@@ -3,12 +3,19 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <limits>
 #include <random>
 #include <stdexcept>
 
 namespace music {
+std::uint32_t randomSeed() {
+    // Some standard libraries provide a deterministic random_device.
+    const auto ticks=std::chrono::steady_clock::now().time_since_epoch().count();
+    return std::random_device{}() ^ static_cast<std::uint32_t>(ticks);
+}
+
 namespace {
 
 constexpr int scale[] = {60, 62, 64, 65, 67, 69, 71};
@@ -298,6 +305,58 @@ Melody compose(const std::vector<int>& degrees, std::uint32_t seed, bool decorat
     return notes;
 }
 
+namespace {
+// Answer with related motion, keeping the question's rhythm or its opening.
+// Rank short diatonic paths by their approach from and to adjacent bars.
+std::vector<int> answerCell(const std::vector<int>& cell, int from, int to,
+                            bool reprise, bool close, bool finalBar, std::mt19937& rng) {
+    const int count=static_cast<int>(cell.size())-(close && cell.size()>=4);
+    const int keep=reprise ? std::min(2,count-1) : 0;
+    const int sign=finalBar ? 1 : (close || rng()%2 ? -1 : 1);
+    int lowest=std::numeric_limits<int>::max();
+    std::vector<int> best, line(count);
+    for (int trial=0;trial<72;++trial) {
+        int cost=int(rng()%6),changed=0;
+        for (int i=0;i<count;++i) {
+            const int prev=i ? line[i-1] : from;
+            const int motion=i ? std::clamp(sign*(cell[i]-cell[i-1]),-2,2) : 0;
+            int d=cell[i];
+            if (i>=keep) {
+                if (!i) d=1+int((trial+rng()%3)%7);
+                else {
+                    int step=motion+int(rng()%3)-1;
+                    if (!step) step=rng()%2 ? 1 : -1;
+                    if (prev+step<1 || prev+step>7) step=-step;
+                    d=prev+step;
+                }
+                const int jump=d-prev;
+                cost+=3*std::max(0,std::abs(jump)-2);
+                if (i) cost+=std::abs(jump-motion);
+                if (i>=2 && line[i-2]==d) cost+=2;
+                if (!jump) cost+=4;
+                if (d!=cell[i]) ++changed;
+            }
+            line[i]=d;
+        }
+        if (!changed) continue;
+        if (finalBar) {
+            // Land on the tonic or a member of its triad, leaving the
+            // cross-unit pickup free to approach the next theme.
+            cost+=line.back()==1 ? 0 : line.back()==3 || line.back()==5 ? 3 : 16;
+        } else {
+            cost+=3*std::max(0,std::abs(line.back()-to)-1);
+            if (line.back()==to) cost+=2;
+        }
+        if (cost<lowest) { lowest=cost; best=line; }
+    }
+    if (best.empty()) {
+        best.assign(cell.begin(),cell.begin()+count);
+        best.back()+=best.back()<5 ? 1 : -1;
+    }
+    return best;
+}
+} // namespace
+
 Melody composeMotifs(const std::vector<int>& degrees, std::uint32_t seed) {
     if (degrees.empty() || degrees.size() > 1024)
         throw std::invalid_argument("Expected 1..1024 degrees");
@@ -306,8 +365,26 @@ Melody composeMotifs(const std::vector<int>& degrees, std::uint32_t seed) {
     const int groups = (size+4)/5;
     Melody result;
     const int sections = (groups+1)/2*4;
+    std::mt19937 form(seed^0x96d078abu);
+    std::mt19937 phrasing(seed^0x12ee38abu);
+    enum class Ending { Answer, Repeat, Space };
+    Ending previous=Ending::Answer;
+    int answers=0;
     for (int s=0; s<sections; ++s) {
         const int role = s%4; // A, A', B, A''
+        if (!role) answers=0;
+        // Select once per phrase. Keep the draw independent of note density.
+        const auto roll=phrasing()%100;
+        auto ending=roll<50 ? Ending::Answer : roll<80 ? Ending::Repeat : Ending::Space;
+        if (ending!=Ending::Answer && ending==previous) ending=Ending::Answer;
+        if (answers==3) ending=phrasing()%2 ? Ending::Repeat : Ending::Space;
+        if (role==3 && !answers) ending=Ending::Answer;
+        if (ending==Ending::Answer) ++answers;
+        previous=ending;
+        constexpr int rests[]={1,2,2,4};
+        const int restBeats=ending==Ending::Space ? rests[phrasing()%((role==0 || role==3) ? 3 : 4)] : 0;
+        const auto phraseSeed=static_cast<std::uint32_t>(form());
+        std::mt19937 choices(phraseSeed);
         const int base = (s/4)*2;
         const bool derived = role==2 && base+1==groups;
         const int g = base+(role==2 && !derived ? 1 : 0);
@@ -325,28 +402,62 @@ Melody composeMotifs(const std::vector<int>& degrees, std::uint32_t seed) {
         };
         const auto localSeed = seed+g*0x9e3779b9u;
         const int variation = role==1 ? 1 : derived ? 2 : 0;
-        const auto& pattern = grid[cell.size()-1][(localSeed%3+variation)%3];
-        auto phrase = compose(cell,localSeed+role*317u);
+        const int pattern=(localSeed%3+variation)%3;
+        const int start=s*motifBars*bar;
+        auto emit=[&](Note n,int step) {
+            n.start=start+step*120;
+            n.motif=true;
+            n.phraseSeed=phraseSeed;
+            n.sourceIndex+=first;
+            if (!result.empty()) result.back().duration=n.start-result.back().start;
+            result.push_back(n);
+        };
+        const bool lift=role==3 && choices()%100<58 && ending!=Ending::Repeat;
+        const bool anticipate=role!=3 && choices()%100<55 && ending==Ending::Answer;
+        const int nextGroup=role==1 && base+1<groups ? base+1 : base;
+        const int target=degrees[(nextGroup*size+groups-1)/groups];
+        std::mt19937 replies(phraseSeed^0x7d69a353u);
         for (int pass=0; pass<motifBars; ++pass) {
+            if (pass && restBeats==4) break;
+            const bool repeat=pass && ending==Ending::Repeat;
+            const bool respond=pass ? !repeat : role==1;
+            const bool close=pass && !repeat && (role==1 || role==3);
+            const auto pitches=respond ? answerCell(cell,result.back().degree,
+                pass ? target : cell.back(),!pass,close,role==3 && pass,replies) : cell;
+            const int rhythmIndex=repeat ? localSeed%3 : close ? (pattern+1+replies()%2)%3 : pattern;
+            const auto& rhythm=grid[pitches.size()-1][rhythmIndex];
+            auto phrase=compose(pitches,localSeed+role*317u+pass*31u);
             for (std::size_t k=0; k<phrase.size(); ++k) {
                 auto n = phrase[k];
                 const int slot = n.sourceIndex;
-                int step = pattern[slot];
+                int step = rhythm[slot];
+                const int cutoff=16-4*restBeats;
+                if (pass && step>=cutoff) continue;
                 if (!n.original) {
                     // Keep only the final approach to a target, never crowd a short gap.
-                    const int width = pattern[slot+1]-step;
+                    const int width = rhythm[slot+1]-step;
                     if (width<3 || !phrase[k+1].original) continue;
-                    if (role==3 ? pass==1 : pass==0) continue;
-                    if (role==0 && slot%2) continue;
+                    if (repeat || close || (!pass && role!=3)) continue;
+                    if (pass && rhythm[slot+1]>=cutoff) continue;
+                    if (choices()%100<(role==0 ? 45u : 20u)) continue;
                     step += width-(width>=5 && !n.accidental ? 2 : 1);
                 }
-                if (derived || (role==3 && pass==0)) n.pitch += 12;
-                n.start = (motifBars*s+pass)*bar+step*120;
-                n.motif = true;
-                n.sourceIndex += first;
-                if (!result.empty()) result.back().duration = n.start-result.back().start;
-                result.push_back(n);
+                if (derived || (lift && pass==0)) n.pitch += 12;
+                if (respond && n.original) {
+                    n.response=true;
+                    n.original=false;
+                    n.velocity=close ? 86 : 91;
+                }
+                if (pass && !step && anticipate) --step;
+                emit(n,pass*16+step);
             }
+        }
+        if (restBeats) {
+            Note rest=result.back();
+            rest.original=rest.response=false;
+            rest.rest=true;
+            rest.sourceIndex-=first;
+            emit(rest,32-4*restBeats);
         }
     }
     result.back().duration = sections*motifBars*bar-result.back().start;
@@ -364,7 +475,7 @@ void appendUnit(Melody& song, const Melody& unit) {
         const int delta = unit.front().degree-last.degree;
         // Approach a distant new theme by a diatonic neighbour. This stays
         // inside the last beat, which can be revised while audio is playing.
-        if (std::abs(delta)>=3 && last.duration>=360) {
+        if (!last.rest && std::abs(delta)>=3 && last.duration>=360) {
             const int d=unit.front().degree+(delta>0 ? -1 : 1);
             last.duration-=120;
             song.push_back({d,pitch(d),offset-120,120,74,false,0,last.sourceIndex,true,true});
@@ -403,7 +514,7 @@ Melody pulseNotes(const Melody& notes) {
     const int end = notes.back().start + notes.back().duration;
     // Compare overlap of whole figures. A grace note cannot steal a chord.
     std::vector<const Note*> points;
-    for (const auto& n : notes) if (n.original) points.push_back(&n);
+    for (const auto& n : notes) if (n.anchor() || n.rest) points.push_back(&n);
     if (points.empty()) points.push_back(&notes.front());
     std::size_t first = 0;
     for (long long t=0; t<end; t+=ticksPerBeat) {
